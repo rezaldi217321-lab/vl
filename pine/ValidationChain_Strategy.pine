@@ -1,0 +1,784 @@
+//@version=6
+strategy("⚡ Validation Chain Engine", "VCE", overlay=true, initial_capital=10000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, commission_type=strategy.commission.percent, commission_value=0.1, slippage=2, max_labels_count=100)
+
+// ═══════════ INPUT ═══════════
+gD = "1. Periode"
+startT   = input.time(timestamp("2022-01-01T00:00:00+00:00"), "Mulai", group=gD)
+endT     = input.time(timestamp("2030-12-31T23:59:00+00:00"), "Selesai", group=gD)
+holdT    = input.time(timestamp("2025-07-01T00:00:00+00:00"), "Awal holdout OOS (parameter dibekukan)", group=gD)
+trainM   = input.int(12, "Train (bulan)", minval=3, group=gD)
+valM     = input.int(3, "Validation (bulan)", minval=1, group=gD)
+testM    = input.int(3, "Test (bulan)", minval=1, group=gD)
+
+gS = "2. Strategi"
+fastLen  = input.int(20, "EMA cepat", minval=5, group=gS)
+slowLen  = input.int(50, "EMA lambat", minval=10, group=gS)
+atrLen   = input.int(14, "ATR", group=gS)
+atrMult  = input.float(2.0, "Stop = ATR x", step=0.1, group=gS)
+rr       = input.float(2.5, "Take profit (R)", step=0.1, group=gS)
+volMin   = input.float(1.0, "Volume minimal (x rata-rata 20)", step=0.1, group=gS)
+allowS   = input.bool(true, "Izinkan SHORT", group=gS)
+
+gR = "3. Risiko & biaya"
+riskPct  = input.float(1.0, "Risiko per trade (% modal)", step=0.25, group=gR) / 100
+feePct   = input.float(0.10, "Fee per sisi (%)", step=0.01, group=gR) / 100
+slipPct  = input.float(0.05, "Slippage per sisi (%)", step=0.01, group=gR) / 100
+fundPct  = input.float(0.0, "Biaya funding per 8 jam (%) - isi manual", step=0.005, group=gR) / 100
+
+gG = "4. Gate"
+minTrades = input.int(100, "Minimal trade backtest", group=gG)
+minOOS    = input.int(30, "Minimal trade out-of-sample (WF + holdout)", group=gG)
+minHold   = input.int(15, "Minimal trade holdout", group=gG)
+minSide   = input.int(15, "Minimal trade OOS per arah", group=gG)
+minValid  = input.int(70, "Minimal Validation Score", group=gG)
+
+gM = "5. Monte Carlo"
+mcPerBar = input.int(100, "Simulasi per bar", minval=10, maxval=250, group=gM)
+mcBars   = input.int(100, "Jumlah bar komputasi (total = per bar x bar)", minval=20, maxval=500, group=gM)
+mcBlock  = input.int(3, "Panjang blok bootstrap", minval=1, maxval=20, group=gM)
+ruinDD   = input.float(30, "Definisi ruin: drawdown (%)", group=gM) / 100
+
+gX = "6. Data manual (hanya memengaruhi sinyal terkini)"
+onchainIn = input.string("TIDAK TERSEDIA", "On-chain", options=["TIDAK TERSEDIA","BULLISH","NETRAL","BEARISH"], group=gX)
+newsIn    = input.string("TIDAK TERSEDIA", "Berita / narasi / sentimen", options=["TIDAK TERSEDIA","BULLISH","NETRAL","BEARISH"], group=gX)
+
+gP = "7. Tampilan"
+showMain = input.bool(true, "Panel utama", group=gP)
+showAg   = input.bool(true, "Panel 15 agen", group=gP)
+showWF   = input.bool(false, "Panel window walk-forward", group=gP)
+
+// ═══════════ DATA EKSTERNAL (bar harian yang sudah tutup, tanpa future data) ═══════════
+f_daily() =>
+    [close[1], ta.sma(close, 50)[1], ta.sma(close, 200)[1], close[31], close[366], ta.highest(high, 365)[1], ta.lowest(low, 365)[1]]
+
+f_d(string s) =>
+    request.security(s, "D", f_daily(), lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+
+[aC, aS50, aS200, aC30, aC365, aHi, aLo]        = f_d(syminfo.tickerid)
+[btcC, btcS50, btcS200, btcC30, btcX1, btcX2, btcX3] = f_d("BINANCE:BTCUSDT")
+[totC, totS50, totS200, totC30, totX1, totX2, totX3] = f_d("CRYPTOCAP:TOTAL")
+[domC, domS50, domS200, domC30, domX1, domX2, domX3] = f_d("CRYPTOCAP:BTC.D")
+[dxyC, dxyS50, dxyS200, dxyC30, dxyX1, dxyX2, dxyX3] = f_d("TVC:DXY")
+[spxC, spxS50, spxS200, spxC30, spxX1, spxX2, spxX3] = f_d("SP:SPX")
+[vixC, vixS50, vixS200, vixC30, vixX1, vixX2, vixX3] = f_d("TVC:VIX")
+
+string tk = str.replace(syminfo.ticker, ".P", "")
+string base = str.replace(str.replace(tk, "USDT", ""), "1000", "")
+bool isMetal  = base == "XAU" or base == "XAG" or base == "XPD"
+bool isEquity = base == "INTC" or base == "NVDA" or base == "QQQ"
+bool isCrypto = not isMetal and not isEquity
+string perpTk = base == "SHIB" or base == "PEPE" ? "1000" + tk : tk
+oiNow = request.security("BINANCE:" + perpTk + ".P_OI", "D", close[1], lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+oiOld = request.security("BINANCE:" + perpTk + ".P_OI", "D", close[8], lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true)
+
+// Fundamental: hanya saham, hanya ditampilkan untuk kondisi terkini (tidak dipakai di backtest)
+string fSym = base == "NVDA" ? "NASDAQ:NVDA" : base == "INTC" ? "NASDAQ:INTC" : syminfo.tickerid
+revQ  = request.financial(fSym, "TOTAL_REVENUE", "FQ", ignore_invalid_symbol=true)
+revY  = request.financial(fSym, "REVENUE_ONE_YEAR_GROWTH", "FQ", ignore_invalid_symbol=true)
+fcfQ  = request.financial(fSym, "FREE_CASH_FLOW", "FQ", ignore_invalid_symbol=true)
+debtQ = request.financial(fSym, "DEBT_TO_EQUITY", "FQ", ignore_invalid_symbol=true)
+
+// ═══════════ INDIKATOR ═══════════
+atr    = ta.atr(atrLen)
+rsi    = ta.rsi(close, 14)
+volAvg = ta.sma(volume, 20)
+volR   = nz(volAvg > 0 ? volume / volAvg : na, 1.0)
+[macdL, macdS, macdH] = ta.macd(close, 12, 26, 9)
+atrPct = atr / close
+atrMed = ta.median(atrPct, 200)
+ema200 = ta.ema(close, 200)
+hh20   = ta.highest(high, 20)[1]
+ll20   = ta.lowest(low, 20)[1]
+roc20  = ta.roc(close, 20)
+athX   = ta.max(high)
+
+f_sig(int f, int s, float vm) =>
+    float ef = ta.ema(close, f)
+    float es = ta.ema(close, s)
+    bool volOk = volR >= vm
+    bool lc = close > ef and ef > es and rsi > 50 and rsi < 72 and volOk
+    bool sc = close < ef and ef < es and rsi < 50 and rsi > 28 and volOk
+    bool le = close < es
+    bool se = close > es
+    [lc, sc, le, se]
+
+[l0, s0, xl0, xs0] = f_sig(fastLen, slowLen, volMin)
+[l1, s1, xl1, xs1] = f_sig(math.round(fastLen * 0.75), math.round(slowLen * 0.8), volMin)
+[l2, s2, xl2, xs2] = f_sig(math.round(fastLen * 1.25), math.round(slowLen * 1.2), volMin)
+[l9, s9, xl9, xs9] = f_sig(fastLen, slowLen, 0.0)
+
+bool inWin = time >= startT and time <= endT
+
+// Rezim pada saat entry
+int  trendReg = close > ema200 and ema200 > ema200[20] ? 1 : close < ema200 and ema200 < ema200[20] ? -1 : 0
+bool hiVol    = atrPct > atrMed
+bool riskOn   = spxC > spxS50 and vixC < 20
+
+// ═══════════ MESIN SIMULASI ═══════════
+type Sim
+    float eq
+    float peak
+    float mdd
+    float prevM
+    int   dir
+    float entry
+    float stop
+    float tp
+    float frac
+    int   tIn
+    int   tag
+    int   seg
+    int   regT
+    bool  regV
+    bool  regR
+    array<float> r
+    array<int>   tOut
+    float sumB
+    float sumB2
+    float sumD2
+    int   nB
+
+f_newSim() =>
+    Sim.new(1.0, 1.0, 0.0, 1.0, 0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, false, false, array.new<float>(), array.new<int>(), 0.0, 0.0, 0.0, 0)
+
+// Trade out-of-sample (urut waktu)
+var array<float> oR   = array.new<float>()
+var array<int>   oTag = array.new<int>()
+var array<int>   oSeg = array.new<int>()
+var array<int>   oDir = array.new<int>()
+var array<int>   oTrd = array.new<int>()
+var array<bool>  oVol = array.new<bool>()
+var array<bool>  oRsk = array.new<bool>()
+// Statistik trade strategi dasar
+var array<int>   bDir  = array.new<int>()
+var array<float> bHold = array.new<float>()
+
+method close_(Sim s, float px, float fee, float slip, int id) =>
+    float days = (time - s.tIn) / 86400000.0
+    float net = s.frac * (s.dir * (px / s.entry - 1) - 2 * (fee + slip) - fundPct * 3 * days)
+    s.eq := s.eq * (1 + net)
+    s.r.push(net)
+    s.tOut.push(time)
+    if id == 0
+        bDir.push(s.dir)
+        bHold.push(days)
+    if s.tag > 0 and id <= 4
+        oR.push(net)
+        oTag.push(s.tag)
+        oSeg.push(s.seg)
+        oDir.push(s.dir)
+        oTrd.push(s.regT)
+        oVol.push(s.regV)
+        oRsk.push(s.regR)
+    s.dir := 0
+
+// Sinyal yang dikirim ke sini berasal dari bar SEBELUMNYA; eksekusi di open bar ini
+method step(Sim s, bool ls, bool ss, bool xl, bool xs, float atrSig, float mult, float fee, float slip, int id, int tag, int seg, int rt, bool rv, bool rk) =>
+    if s.dir == 1 and (xl or not inWin)
+        s.close_(open, fee, slip, id)
+    if s.dir == -1 and (xs or not inWin)
+        s.close_(open, fee, slip, id)
+    int want = ls ? 1 : ss and allowS ? -1 : 0
+    if s.dir == 0 and want != 0 and inWin and not na(atrSig) and atrSig > 0
+        float dist = atrSig * mult
+        s.dir   := want
+        s.entry := open
+        s.stop  := open - want * dist
+        s.tp    := open + want * dist * rr
+        s.frac  := math.min(1.0, riskPct / (dist / open))
+        s.tIn   := time
+        s.tag   := tag
+        s.seg   := seg
+        s.regT  := rt
+        s.regV  := rv
+        s.regR  := rk
+    // Jika stop dan TP tersentuh di bar yang sama, anggap stop lebih dulu (konservatif)
+    if s.dir == 1
+        if low <= s.stop
+            s.close_(math.min(open, s.stop), fee, slip, id)
+        else if high >= s.tp
+            s.close_(math.max(open, s.tp), fee, slip, id)
+    else if s.dir == -1
+        if high >= s.stop
+            s.close_(math.max(open, s.stop), fee, slip, id)
+        else if low <= s.tp
+            s.close_(math.min(open, s.tp), fee, slip, id)
+    if inWin
+        float m = s.dir == 0 ? s.eq : s.eq * (1 + s.frac * (s.dir * (close / s.entry - 1) - 2 * (fee + slip)))
+        float br = m / s.prevM - 1
+        s.prevM := m
+        s.peak  := math.max(s.peak, m)
+        s.mdd   := math.max(s.mdd, 1 - m / s.peak)
+        s.sumB  += br
+        s.sumB2 += br * br
+        s.sumD2 += br < 0 ? br * br : 0.0
+        s.nB    += 1
+
+// Skenario: 0-4 kandidat parameter, 5-9 uji ketahanan
+var array<Sim> sims = array.new<Sim>()
+if barstate.isfirst
+    for i = 0 to 9
+        sims.push(f_newSim())
+
+// ═══════════ WALK-FORWARD ═══════════
+const float MONTH = 2629800000.0
+var int firstT = na
+var float firstC = na
+var float bhPeak = na
+var float bhMdd = 0.0
+var int lastT = na
+var float lastC = na
+if inWin
+    if na(firstT)
+        firstT := time
+        firstC := open
+        bhPeak := open
+    lastT := time
+    lastC := close
+    bhPeak := math.max(bhPeak, close)
+    bhMdd := math.max(bhMdd, 1 - close / bhPeak)
+
+var int chosen = 0
+var int curSeg = -1
+var bool frozen = false
+var array<int>   wSeg  = array.new<int>()
+var array<int>   wPar  = array.new<int>()
+var array<int>   wTime = array.new<int>()
+var array<float> isExp = array.new<float>()
+
+f_score(Sim s, float from, float to) =>
+    float sum = 0.0
+    float sq = 0.0
+    int n = 0
+    if s.r.size() > 0
+        for i = 0 to s.r.size() - 1
+            int t = s.tOut.get(i)
+            if t >= from and t < to
+                float v = s.r.get(i)
+                sum += v
+                sq += v * v
+                n += 1
+    float mean = n > 0 ? sum / n : 0.0
+    float sd = n > 1 ? math.sqrt(math.max(0.0, (sq - n * mean * mean) / (n - 1))) : 0.0
+    float score = n >= 5 and sd > 0 ? mean / sd * math.sqrt(n) : -999.0
+    [score, mean, sum, n]
+
+// Pilih parameter: peringkat di TRAIN, wajib positif di VALIDATION
+f_select(float boundary) =>
+    float vFrom = boundary - valM * MONTH
+    float tFrom = vFrom - trainM * MONTH
+    int best = 0
+    float bestS = -1e9
+    float bestMean = 0.0
+    bool found = false
+    for i = 0 to 4
+        [sc, mean, sumT, nT] = f_score(sims.get(i), tFrom, vFrom)
+        [scV, meanV, sumV, nV] = f_score(sims.get(i), vFrom, boundary)
+        bool okVal = sumV > 0
+        if (okVal and not found) or (okVal == found and sc > bestS)
+            best := i
+            bestS := sc
+            bestMean := mean
+            found := found or okVal
+    [best, bestMean]
+
+float firstTest = na(firstT) ? na : firstT + (trainM + valM) * MONTH
+int tagNow = 0
+if inWin and not na(firstTest) and time >= firstTest
+    if time < holdT
+        int k = int(math.floor((time - firstTest) / (testM * MONTH)))
+        if k != curSeg
+            curSeg := k
+            [b, m] = f_select(firstTest + k * testM * MONTH)
+            chosen := b
+            wSeg.push(k)
+            wPar.push(b)
+            wTime.push(time)
+            isExp.push(m)
+        tagNow := 1
+    else
+        if not frozen
+            [b, m] = f_select(holdT)
+            chosen := b
+            frozen := true
+        tagNow := 2
+
+// ═══════════ JALANKAN SEMUA SKENARIO ═══════════
+float a1 = atr[1]
+int  rt1 = trendReg[1]
+bool rv1 = hiVol[1]
+bool rk1 = riskOn[1]
+
+f_run(int id, bool ls, bool ss, bool xl, bool xs, float aSig, float mult, float fee, float slip) =>
+    int tg = id <= 4 and id == chosen ? tagNow : 0
+    sims.get(id).step(ls, ss, xl, xs, aSig, mult, fee, slip, id, tg, curSeg, rt1, rv1, rk1)
+
+// Entry hanya saat kondisi BARU terpenuhi
+bool eL0 = l0 and not l0[1]
+bool eS0 = s0 and not s0[1]
+bool eL1 = l1 and not l1[1]
+bool eS1 = s1 and not s1[1]
+bool eL2 = l2 and not l2[1]
+bool eS2 = s2 and not s2[1]
+bool eL9 = l9 and not l9[1]
+bool eS9 = s9 and not s9[1]
+
+f_run(0, eL0[1], eS0[1], xl0[1], xs0[1], a1, atrMult, feePct, slipPct)
+f_run(1, eL1[1], eS1[1], xl1[1], xs1[1], a1, atrMult, feePct, slipPct)
+f_run(2, eL2[1], eS2[1], xl2[1], xs2[1], a1, atrMult, feePct, slipPct)
+f_run(3, eL0[1], eS0[1], xl0[1], xs0[1], a1, atrMult * 0.75, feePct, slipPct)
+f_run(4, eL0[1], eS0[1], xl0[1], xs0[1], a1, atrMult * 1.25, feePct, slipPct)
+f_run(5, eL0[2], eS0[2], xl0[1], xs0[1], a1, atrMult, feePct, slipPct)
+f_run(6, eL0[1], eS0[1], xl0[2], xs0[2], a1, atrMult, feePct, slipPct)
+f_run(7, eL0[1], eS0[1], xl0[1], xs0[1], a1, atrMult, feePct * 1.2, slipPct)
+f_run(8, eL0[1], eS0[1], xl0[1], xs0[1], a1, atrMult, feePct, slipPct * 1.5)
+f_run(9, eL9[1], eS9[1], xl9[1], xs9[1], a1, atrMult, feePct, slipPct)
+
+// ═══════════ ORDER STRATEGY TESTER (parameter dasar) ═══════════
+f_qty(float mult) =>
+    strategy.equity * math.min(1.0, riskPct / (atr * mult / close)) / (close * syminfo.pointvalue)
+
+var float stopD = na
+if inWin
+    if eL0 and strategy.position_size <= 0
+        stopD := atr * atrMult
+        strategy.entry("L", strategy.long, qty=f_qty(atrMult))
+    if eS0 and allowS and strategy.position_size >= 0
+        stopD := atr * atrMult
+        strategy.entry("S", strategy.short, qty=f_qty(atrMult))
+    if strategy.position_size > 0
+        strategy.exit("XL", "L", stop=strategy.position_avg_price - stopD, limit=strategy.position_avg_price + stopD * rr)
+        if xl0
+            strategy.close("L")
+    if strategy.position_size < 0
+        strategy.exit("XS", "S", stop=strategy.position_avg_price + stopD, limit=strategy.position_avg_price - stopD * rr)
+        if xs0
+            strategy.close("S")
+else
+    strategy.close_all()
+
+// ═══════════ STATISTIK ═══════════
+f_stats(array<float> a) =>
+    int n = a.size()
+    float eq = 1.0
+    float pk = 1.0
+    float dd = 0.0
+    float gp = 0.0
+    float gl = 0.0
+    float sum = 0.0
+    float sq = 0.0
+    int w = 0
+    if n > 0
+        for i = 0 to n - 1
+            float v = a.get(i)
+            eq *= 1 + v
+            pk := math.max(pk, eq)
+            dd := math.max(dd, 1 - eq / pk)
+            if v > 0
+                gp += v
+                w += 1
+            else
+                gl -= v
+            sum += v
+            sq += v * v
+    float mean = n > 0 ? sum / n : 0.0
+    float sd = n > 1 ? math.sqrt(math.max(0.0, (sq - n * mean * mean) / (n - 1))) : 0.0
+    float tstat = sd > 0 ? mean / sd * math.sqrt(n) : 0.0
+    float pf = gl > 0 ? gp / gl : gp > 0 ? 99.0 : 0.0
+    float wr = n > 0 ? w * 1.0 / n : 0.0
+    [n, eq - 1, wr, pf, mean, dd, tstat]
+
+f_clamp(float x) =>
+    math.max(0.0, math.min(1.0, nz(x)))
+
+// ═══════════ MONTE CARLO (block bootstrap, dicicil di beberapa bar) ═══════════
+var array<float> mcPool = array.new<float>()
+var array<float> mcRet  = array.new<float>()
+var array<float> mcDD   = array.new<float>()
+var int mcRuin = 0
+var bool mcInit = false
+if barstate.ishistory and bar_index > last_bar_index - mcBars
+    if not mcInit
+        mcPool := oR.copy()
+        mcInit := true
+    int n = mcPool.size()
+    if n >= 20
+        for sim = 1 to mcPerBar
+            float eq = 1.0
+            float pk = 1.0
+            float dd = 0.0
+            int idx = 0
+            for j = 0 to n - 1
+                if j % mcBlock == 0
+                    idx := int(math.floor(math.random(0, n)))
+                eq *= 1 + mcPool.get((idx + j % mcBlock) % n)
+                pk := math.max(pk, eq)
+                dd := math.max(dd, 1 - eq / pk)
+            mcRet.push(eq - 1)
+            mcDD.push(dd)
+            if dd >= ruinDD
+                mcRuin += 1
+
+// ═══════════ EVALUASI AKHIR ═══════════
+var table tM = table.new(position.top_right, 2, 48, bgcolor=color.new(#0b1020, 5), border_width=1, border_color=color.new(color.gray, 80))
+var table tA = table.new(position.bottom_left, 6, 18, bgcolor=color.new(#0b1020, 5), border_width=1, border_color=color.new(color.gray, 80))
+var table tW = table.new(position.top_left, 7, 14, bgcolor=color.new(#0b1020, 5), border_width=1, border_color=color.new(color.gray, 80))
+var string lastSignal = "WAIT"
+
+f_p(float x) =>
+    na(x) ? "N/A" : str.tostring(x * 100, "#.##") + "%"
+f_n(float x) =>
+    na(x) ? "N/A" : str.tostring(x, "#.##")
+f_row(int row, string k, string v, color c) =>
+    table.cell(tM, 0, row, k, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(tM, 1, row, v, text_color=c, text_size=size.tiny, text_halign=text.align_left)
+f_head(int row, string k) =>
+    table.cell(tM, 0, row, k, text_color=color.yellow, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(tM, 1, row, "", text_size=size.tiny)
+f_dirTxt(float s) =>
+    s > 0.2 ? "BULLISH" : s < -0.2 ? "BEARISH" : "NETRAL"
+f_vote(bool c) =>
+    c ? 1.0 : -1.0
+f_man(string v) =>
+    v == "BULLISH" ? 1.0 : v == "BEARISH" ? -1.0 : 0.0
+
+f_set(array<bool> okA, array<float> scA, array<string> evA, array<string> invA, int i, bool ok, float sc, string ev, string inv) =>
+    okA.set(i, ok)
+    if ok
+        scA.set(i, math.max(-1.0, math.min(1.0, sc)))
+        evA.set(i, ev)
+        invA.set(i, inv)
+
+if barstate.islast and not na(firstT)
+    Sim s = sims.get(0)
+    // --- Backtest ---
+    [bN, bRet, bWR, bPF, bExp, bDDt, bT] = f_stats(s.r)
+    float years = math.max((lastT - firstT) / 31557600000.0, 0.01)
+    float cagr = s.eq > 0 ? math.pow(s.eq, 1 / years) - 1 : -1.0
+    float ppy = s.nB / years
+    float mB = s.nB > 0 ? s.sumB / s.nB : 0.0
+    float sdB = s.nB > 1 ? math.sqrt(math.max(0.0, s.sumB2 / s.nB - mB * mB)) : 0.0
+    float dsd = s.nB > 0 ? math.sqrt(s.sumD2 / s.nB) : 0.0
+    float sharpe = sdB > 0 ? mB / sdB * math.sqrt(ppy) : 0.0
+    float sortino = dsd > 0 ? mB / dsd * math.sqrt(ppy) : 0.0
+    float calmar = s.mdd > 0 ? cagr / s.mdd : na
+    float bh = lastC / firstC - 1
+    float avgHold = bHold.size() > 0 ? bHold.avg() : na
+    bool btPass = bN >= minTrades and bPF > 1.15 and bExp > 0 and s.mdd < 0.35
+
+    // --- Walk-forward & holdout ---
+    array<float> wfR = array.new<float>()
+    array<float> hoR = array.new<float>()
+    array<float> longR = array.new<float>()
+    array<float> shortR = array.new<float>()
+    if oR.size() > 0
+        for i = 0 to oR.size() - 1
+            float v = oR.get(i)
+            if oTag.get(i) == 1
+                wfR.push(v)
+            else
+                hoR.push(v)
+            if oDir.get(i) == 1
+                longR.push(v)
+            else
+                shortR.push(v)
+
+    array<float> winRet = array.new<float>()
+    int nW = wSeg.size()
+    if showWF
+        table.clear(tW, 0, 0, 6, 13)
+        array<string> hd = array.from("Mulai test", "Param", "Return", "DD", "PF", "Win", "Trade")
+        for c = 0 to 6
+            table.cell(tW, c, 0, hd.get(c), text_color=color.yellow, text_size=size.tiny)
+    if nW > 0
+        for w = 0 to nW - 1
+            array<float> t = array.new<float>()
+            if oR.size() > 0
+                for i = 0 to oR.size() - 1
+                    if oTag.get(i) == 1 and oSeg.get(i) == wSeg.get(w)
+                        t.push(oR.get(i))
+            [n, ret, wr, pf, ex, dd, ts] = f_stats(t)
+            if n > 0
+                winRet.push(ret)
+            int row = w - math.max(0, nW - 12) + 1
+            if showWF and row >= 1
+                array<string> vals = array.from(str.format_time(wTime.get(w), "yyyy-MM"), "P" + str.tostring(wPar.get(w)), f_p(ret), f_p(dd), f_n(pf), f_p(wr), str.tostring(n))
+                for c = 0 to 6
+                    table.cell(tW, c, row, vals.get(c), text_color=color.white, text_size=size.tiny)
+
+    int nWin = winRet.size()
+    float wfAvg = nWin > 0 ? winRet.avg() : na
+    float wfMed = nWin > 0 ? winRet.median() : na
+    float wfWorst = nWin > 0 ? winRet.min() : na
+    float wfBest = nWin > 0 ? winRet.max() : na
+    int posW = 0
+    if nWin > 0
+        for v in winRet
+            posW += v > 0 ? 1 : 0
+    float consist = nWin > 0 ? posW * 1.0 / nWin : 0.0
+    bool wfPass = nWin >= 4 and consist >= 0.55 and wfMed > 0
+
+    [oN, oRet, oWR, oPF, oExp, oDD, oT] = f_stats(oR)
+    [hN, hRet, hWR, hPF, hExp, hDD, hT] = f_stats(hoR)
+    float isE = isExp.size() > 0 ? isExp.avg() : na
+    float hSharpe = hN > 1 ? hT / math.sqrt(hN) * math.sqrt(hN / math.max((lastT - holdT) / 31557600000.0, 0.1)) : na
+    float degr = not na(isE) and isE > 0 ? oExp / isE : na
+    bool oosOk = hN >= minHold and hExp > 0 and not na(isE) and isE > 0 and hExp >= 0.5 * isE
+    bool edgeProven = oN >= minOOS and oExp > 0 and oPF > 1.15 and oT > 1.65
+
+    // --- Overfitting ---
+    int ofPts = 0
+    ofPts += na(degr) or degr < 0.3 ? 2 : degr < 0.6 ? 1 : 0
+    ofPts += bN < minTrades or oN < minOOS ? 1 : 0
+    ofPts += nWin > 1 and wfBest > 0 and wfBest > 0.6 * math.max(wfAvg * nWin, 0.0001) ? 1 : 0
+    int negVar = 0
+    for i = 0 to 4
+        negVar += sims.get(i).eq <= 1 ? 1 : 0
+    ofPts += s.eq > 1 and negVar >= 2 ? 2 : negVar == 1 ? 1 : 0
+    ofPts += hN > 0 and hExp <= 0 ? 1 : 0
+    string ofRisk = ofPts <= 1 ? "LOW" : ofPts <= 3 ? "MEDIUM" : ofPts <= 5 ? "HIGH" : "EXTREME"
+
+    // --- Robustness ---
+    float baseRet = s.eq - 1
+    int profitable = 0
+    float retain = 0.0
+    for i = 1 to 9
+        float rv = sims.get(i).eq - 1
+        profitable += rv > 0 ? 1 : 0
+        retain += baseRet > 0 ? f_clamp(rv / baseRet) : 0.0
+    float robust = baseRet > 0 ? 50 * profitable / 9.0 + 50 * retain / 9.0 : 20 * profitable / 9.0
+    string robTxt = robust >= 80 ? "ROBUST" : robust >= 60 ? "MODERATE" : robust >= 40 ? "WEAK" : "FRAGILE"
+
+    // --- Rezim (trade out-of-sample) ---
+    array<string> regN = array.from("BULL", "BEAR", "SIDEWAYS", "HIGH VOL", "LOW VOL", "RISK-ON", "RISK-OFF")
+    array<float> regSum = array.new<float>(7, 0.0)
+    array<int> regCnt = array.new<int>(7, 0)
+    if oR.size() > 0
+        for i = 0 to oR.size() - 1
+            array<int> ids = array.from(oTrd.get(i) == 1 ? 0 : oTrd.get(i) == -1 ? 1 : 2, oVol.get(i) ? 3 : 4, oRsk.get(i) ? 5 : 6)
+            for id in ids
+                regSum.set(id, regSum.get(id) + oR.get(i))
+                regCnt.set(id, regCnt.get(id) + 1)
+    int regTested = 0
+    int regPos = 0
+    for i = 0 to 6
+        if regCnt.get(i) >= 5
+            regTested += 1
+            regPos += regSum.get(i) > 0 ? 1 : 0
+    float regCons = regTested > 0 ? regPos * 1.0 / regTested : 0.0
+    bool regDep = regTested < 3 or regCons < 0.5
+
+    // --- Monte Carlo ---
+    int mcN = mcRet.size()
+    float p5 = mcN > 0 ? array.percentile_linear_interpolation(mcRet, 5) : na
+    float p25 = mcN > 0 ? array.percentile_linear_interpolation(mcRet, 25) : na
+    float p50 = mcN > 0 ? array.percentile_linear_interpolation(mcRet, 50) : na
+    float p75 = mcN > 0 ? array.percentile_linear_interpolation(mcRet, 75) : na
+    float p95 = mcN > 0 ? array.percentile_linear_interpolation(mcRet, 95) : na
+    float dd95 = mcN > 0 ? array.percentile_linear_interpolation(mcDD, 95) : na
+    int losses = 0
+    if mcN > 0
+        for v in mcRet
+            losses += v < 0 ? 1 : 0
+    float pLoss = mcN > 0 ? losses * 1.0 / mcN : na
+    float pRuin = mcN > 0 ? mcRuin * 1.0 / mcN : na
+    bool mcOk = mcN > 0 and pLoss < 0.25 and pRuin < 0.05
+
+    // --- Skor ---
+    float cBT = (btPass ? 0.5 : 0.0) + 0.5 * f_clamp((bPF - 1) / 0.5)
+    float cWF = nWin >= 4 ? f_clamp(consist) : f_clamp(consist) * nWin / 4.0
+    float cOOS = hN > 0 and hExp > 0 ? f_clamp(nz(hExp / isE, 0.5)) * f_clamp(hN * 1.0 / minHold) : 0.0
+    float cMC = mcN > 0 ? f_clamp(1 - pLoss * 2) * f_clamp(1 - pRuin * 5) : 0.0
+    float cRob = robust / 100
+    float cSmp = f_clamp(oN / 150.0)
+    float valid = 15 * cBT + 20 * cWF + 25 * cOOS + 15 * cMC + 15 * cRob + 5 * cSmp + 5 * regCons
+    float edge = 20 * f_clamp(oExp > 0 ? oT / 3 : 0) + 15 * cWF + 15 * f_clamp((oPF - 1) / 0.6) + 10 * f_clamp(1 - oDD / 0.4) + 15 * cRob + 10 * cMC + 5 * regCons + 10 * cSmp
+    edge := oN < minOOS ? math.min(edge, 39) : edge
+    string edgeTxt = edge >= 90 ? "VERY STRONG" : edge >= 75 ? "STRONG" : edge >= 60 ? "MODERATE" : edge >= 40 ? "WEAK" : "NO PROVEN EDGE"
+
+    // ═══ SETUP SAAT INI (parameter terpilih) ═══
+    bool curL = chosen == 1 ? l1 : chosen == 2 ? l2 : l0
+    bool curS = chosen == 1 ? s1 : chosen == 2 ? s2 : s0
+    int setup = curL ? 1 : curS and allowS ? -1 : 0
+
+    // ═══ 15 AGEN BERBASIS ATURAN ═══
+    array<string> aName = array.from("1 Cycle", "2 Price Action", "3 Technical", "4 On-Chain", "5 Macro", "6 Liquidity", "7 Historical", "8 Backtest", "9 Walk-Forward", "10 Monte Carlo", "11 Refleksivitas", "12 Manaj. Risiko", "13 Fundamental", "14 Benchmark", "15 Risiko Kripto", "OOS", "Robustness")
+    // Bobot contoh Anda berjumlah 105%, ditambah agen 2 & 11-15; semuanya dinormalisasi
+    array<float> aW = array.from(15.0, 5.0, 15.0, 15.0, 10.0, 10.0, 10.0, 10.0, 5.0, 5.0, 5.0, 5.0, 5.0, 3.0, 5.0, 5.0, 5.0)
+    array<float> aS = array.new<float>(17, 0.0)
+    array<bool> aOk = array.new<bool>(17, false)
+    array<string> aEv = array.new<string>(17, "Data tidak tersedia")
+    array<string> aInv = array.new<string>(17, "-")
+
+    f_set(aOk, aS, aEv, aInv, 0, not na(aS200), (f_vote(aC > aS200) + f_vote(aS50 > aS200)) / 2, "Harga vs SMA200D; SMA50D vs SMA200D", "Close harian menembus SMA200D")
+    f_set(aOk, aS, aEv, aInv, 1, not na(hh20), close > hh20 ? 1.0 : close < ll20 ? -1.0 : (close - ll20) / (hh20 - ll20) - 0.5, "Posisi dalam rentang 20 bar; breakout", "Tembus sisi lawan rentang 20 bar")
+    f_set(aOk, aS, aEv, aInv, 2, not na(ema200), (f_vote(close > ema200) + f_vote(macdH > 0) + f_vote(rsi > 50)) / 3, "EMA200; MACD; RSI " + str.tostring(rsi, "#"), "Close menembus EMA200")
+    f_set(aOk, aS, aEv, aInv, 3, isCrypto and onchainIn != "TIDAK TERSEDIA", f_man(onchainIn), "Input manual pengguna", "Perbarui input manual")
+    f_set(aOk, aS, aEv, aInv, 4, not na(dxyS50) and not na(vixC), (f_vote(dxyC < dxyS50) + f_vote(spxC > spxS50) + f_vote(vixC < 20)) / 3, "DXY; SPX vs SMA50; VIX " + f_n(vixC), "DXY dan VIX berbalik")
+    bool oiOk = not na(oiNow) and not na(oiOld)
+    f_set(aOk, aS, aEv, aInv, 5, not na(volume), (f_vote(roc20 > 0) * math.min(volR, 1.0) + (oiOk ? f_vote(oiNow > oiOld) * f_vote(roc20 > 0) : 0.0)) / 2, "Volume " + f_n(volR) + "x" + (oiOk ? "; OI 7h" : "; OI N/A"), "Volume/OI berbalik")
+    float pos365 = not na(aHi) and aHi > aLo ? (aC - aLo) / (aHi - aLo) : na
+    f_set(aOk, aS, aEv, aInv, 6, not na(aC365), (f_vote(aC > aC365) + (pos365 - 0.5) * 2) / 2, "Return 365H; posisi rentang 365H", "Return 365H berubah tanda")
+    f_set(aOk, aS, aEv, aInv, 7, bN >= 30, btPass ? setup : 0.0, "PF " + f_n(bPF) + ", " + str.tostring(bN) + " trade", "PF turun < 1.15")
+    f_set(aOk, aS, aEv, aInv, 8, nWin >= 4, wfPass ? setup : 0.0, "Konsistensi " + f_p(consist), "Window positif < 55%")
+    f_set(aOk, aS, aEv, aInv, 9, mcN > 0, mcOk ? setup : 0.0, "P(rugi) " + f_p(pLoss), "P(rugi) >= 25% atau ruin >= 5%")
+    // 11: lingkaran umpan balik = momentum diperkuat volume/OI; euforia & divergensi mengurangi skor
+    bool loopOn = volR > 1.2 and math.abs(roc20) > 0
+    bool euphoria = rsi > 75 or rsi < 25
+    float s11 = f_vote(roc20 > 0) * (loopOn ? 1.0 : 0.5) * (euphoria ? 0.3 : 1.0)
+    s11 := newsIn != "TIDAK TERSEDIA" ? (s11 + f_man(newsIn)) / 2 : s11
+    f_set(aOk, aS, aEv, aInv, 10, not na(roc20), s11, (loopOn ? "Loop penguatan aktif" : "Loop lemah") + (euphoria ? "; euforia/panik" : "") + "; berita: " + newsIn, "Momentum 20 bar berbalik")
+    float ddAth = nz(close / athX - 1)
+    f_set(aOk, aS, aEv, aInv, 11, not na(aS50), (f_vote(aC > aC30) + f_vote(aC > aS50) + (hiVol ? -0.5 : 0.5)) / 3, "Momentum 30H; tren; vol " + (hiVol ? "tinggi" : "rendah") + "; DD ATH " + f_p(ddAth), "Close < SMA50D")
+    bool hasF = isEquity and base != "QQQ" and not na(revQ) and not na(fcfQ)
+    f_set(aOk, aS, aEv, aInv, 12, hasF, (f_vote(nz(revY) > 0) + f_vote(fcfQ > 0) + f_vote(nz(debtQ, 9) < 1)) / 3, "Growth " + f_n(revY) + "%; FCF; D/E " + f_n(debtQ) + " (valuasi tidak dinilai)", "Laporan kuartal memburuk")
+    f_set(aOk, aS, aEv, aInv, 13, bN >= 10, s.eq - 1 > bh ? setup : bh > 0 ? 0.5 : -0.5, "Strategi " + f_p(s.eq - 1) + " vs B&H " + f_p(bh), "Peringkat vs B&H berubah")
+    f_set(aOk, aS, aEv, aInv, 14, isCrypto and not na(btcS50) and not na(domS50), (f_vote(btcC > btcS50) + f_vote(domC < domS50) + f_vote(totC > totS50)) / 3, "BTC; BTC.D " + f_n(domC) + "; TOTAL", "BTC < SMA50D atau BTC.D naik")
+    f_set(aOk, aS, aEv, aInv, 15, hN >= minHold, oosOk ? setup : 0.0, "Holdout " + f_p(hRet), "Holdout expectancy <= 0")
+    f_set(aOk, aS, aEv, aInv, 16, bN >= 30, robust >= 60 ? setup : 0.0, "Skor " + f_n(robust), "Skor < 60")
+
+    float wAll = 0.0
+    float wAv = 0.0
+    float wBull = 0.0
+    float wBear = 0.0
+    for i = 0 to 16
+        bool applies = not ((i == 3 or i == 14) and not isCrypto) and not (i == 12 and not isEquity)
+        wAll += applies ? aW.get(i) : 0.0
+        if aOk.get(i)
+            wAv += aW.get(i)
+            wBull += aS.get(i) > 0.2 ? aW.get(i) : 0.0
+            wBear += aS.get(i) < -0.2 ? aW.get(i) : 0.0
+    float bull = wAv > 0 ? wBull / wAv : 0.0
+    float bear = wAv > 0 ? wBear / wAv : 0.0
+    float neut = 1 - bull - bear
+    float cover = wAll > 0 ? wAv / wAll : 0.0
+
+    // --- Konflik ---
+    float dirTC = aS.get(0) + aS.get(2)
+    float dirOM = aS.get(3) + aS.get(4)
+    bool conflict = math.min(bull, bear) >= 0.2 or dirTC * dirOM < -0.5
+    bool extreme = math.min(bull, bear) >= 0.3 or (math.abs(dirTC) >= 1.3 and math.abs(dirOM) >= 1.0 and dirTC * dirOM < 0)
+
+    // ═══ GERBANG SINYAL AKHIR ═══
+    float ageMs = timenow - time_close
+    bool stale = ageMs > 3 * 86400000.0 + timeframe.in_seconds() * 1000
+    string quality = stale or cover < 0.6 or oN < minOOS ? "RENDAH" : cover >= 0.85 and oN >= 100 and not isEquity and not isMetal ? "TINGGI" : "SEDANG"
+    [sdN, sdRet, sdWR, sdPF, sdExp, sdDD, sdT] = f_stats(setup == -1 ? shortR : longR)
+
+    array<string> fails = array.new<string>()
+    if setup == 0
+        fails.push("Tidak ada setup entry aktif")
+    if not btPass
+        fails.push("Backtest FAIL")
+    if not wfPass
+        fails.push("Walk-forward FAIL")
+    if not oosOk
+        fails.push("OOS tidak terkonfirmasi")
+    if not edgeProven
+        fails.push("Edge belum terbukti")
+    if not mcOk
+        fails.push("Monte Carlo tidak lolos / N/A")
+    if valid < minValid
+        fails.push("Validation Score < " + str.tostring(minValid))
+    if ofRisk == "HIGH" or ofRisk == "EXTREME"
+        fails.push("Overfitting " + ofRisk)
+    if robust < 60
+        fails.push("Robustness < 60")
+    if bN < minTrades or oN < minOOS or sdN < minSide
+        fails.push("LOW SAMPLE SIZE")
+    if extreme
+        fails.push("Konflik sinyal ekstrem")
+    if setup != 0 and sdExp <= 0
+        fails.push("Sisi " + (setup == 1 ? "LONG" : "SHORT") + " tidak punya edge OOS")
+    if setup == 1 and bull <= bear or setup == -1 and bear <= bull
+        fails.push("Konsensus tidak mendukung arah")
+
+    string signal = stale ? "DATA UNAVAILABLE" : fails.size() > 0 ? "WAIT" : setup == 1 ? "BUY" : "SELL"
+    float dom = signal == "BUY" ? bull : signal == "SELL" ? bear : math.max(neut, math.min(1.0, fails.size() / 6.0))
+    float conf = stale ? 0.0 : dom * cover * (signal == "WAIT" ? 1.0 : valid / 100)
+    color sigC = signal == "BUY" ? color.lime : signal == "SELL" ? color.red : color.yellow
+    string stamp = str.format_time(time_close, "yyyy-MM-dd HH:mm", "Asia/Jakarta") + " WIB"
+
+    if showMain
+        table.clear(tM, 0, 0, 1, 47)
+        f_head(0, "⚡ VALIDATION CHAIN")
+        f_row(1, "ASET / TF", syminfo.tickerid + " / " + timeframe.period, color.white)
+        f_row(2, "SIGNAL", signal, sigC)
+        f_row(3, "CONFIDENCE", f_p(conf), sigC)
+        f_row(4, "CAP WAKTU", stamp, color.white)
+        f_head(5, "BACKTEST " + (btPass ? "PASS" : "FAIL"))
+        f_row(6, "Return / CAGR", f_p(s.eq - 1) + " / " + f_p(cagr), color.white)
+        f_row(7, "Max DD / B&H DD", f_p(s.mdd) + " / " + f_p(bhMdd), color.white)
+        f_row(8, "Sharpe / Sortino / Calmar", f_n(sharpe) + " / " + f_n(sortino) + " / " + f_n(calmar), color.white)
+        f_row(9, "PF / Win rate", f_n(bPF) + " / " + f_p(bWR), color.white)
+        f_row(10, "Trade / Rata2 / Hari", str.tostring(bN) + " / " + f_p(bExp) + " / " + f_n(avgHold), color.white)
+        f_row(11, "vs Buy & Hold", f_p(s.eq - 1 - bh) + " (B&H " + f_p(bh) + ")", s.eq - 1 > bh ? color.lime : color.orange)
+        f_head(12, "WALK-FORWARD " + (wfPass ? "PASS" : "FAIL"))
+        f_row(13, "Window / Konsistensi", str.tostring(nWin) + " / " + f_p(consist), color.white)
+        f_row(14, "Rata2 / Median", f_p(wfAvg) + " / " + f_p(wfMed), color.white)
+        f_row(15, "Terburuk / Terbaik", f_p(wfWorst) + " / " + f_p(wfBest), color.white)
+        f_head(16, "OUT-OF-SAMPLE " + (oosOk ? "✅ CONFIRMED" : "FAILED"))
+        f_row(17, "Return / Trade", f_p(hRet) + " / " + str.tostring(hN), color.white)
+        f_row(18, "Sharpe (perkiraan) / DD", f_n(hSharpe) + " / " + f_p(hDD), color.white)
+        f_row(19, "Per trade IS vs OOS", f_p(isE) + " vs " + f_p(oExp), color.white)
+        f_row(20, "Overfitting", ofRisk + (not na(degr) and degr < 0.5 ? " ⚠️ POSSIBLE OVERFITTING" : ""), ofPts <= 3 ? color.white : color.red)
+        f_head(21, "MONTE CARLO (bukan prediksi pasti)")
+        f_row(22, "Simulasi / Trade dipakai", str.tostring(mcN) + " / " + str.tostring(mcPool.size()), color.white)
+        f_row(23, "P5 / P25", f_p(p5) + " / " + f_p(p25), color.white)
+        f_row(24, "Median / P75 / P95", f_p(p50) + " / " + f_p(p75) + " / " + f_p(p95), color.white)
+        f_row(25, "P(rugi) / Ruin / DD P95", f_p(pLoss) + " / " + f_p(pRuin) + " / " + f_p(dd95), color.white)
+        f_head(26, "ROBUSTNESS " + str.tostring(robust, "#") + "/100 " + robTxt)
+        f_row(27, "Entry+1 / Exit+1", f_p(sims.get(5).eq - 1) + " / " + f_p(sims.get(6).eq - 1), color.white)
+        f_row(28, "Fee+20% / Slip+50%", f_p(sims.get(7).eq - 1) + " / " + f_p(sims.get(8).eq - 1), color.white)
+        f_row(29, "Param P1-P4", f_p(sims.get(1).eq - 1) + " " + f_p(sims.get(2).eq - 1) + " " + f_p(sims.get(3).eq - 1) + " " + f_p(sims.get(4).eq - 1), color.white)
+        string regTxt = ""
+        for i = 0 to 6
+            regTxt += regN.get(i) + " " + (regCnt.get(i) > 0 ? f_p(regSum.get(i)) + " (" + str.tostring(regCnt.get(i)) + ")" : "-") + (i == 2 or i == 4 ? "\n" : i < 6 ? " | " : "")
+        f_row(30, "Rezim (OOS)", regTxt, regDep ? color.orange : color.white)
+        f_head(31, "AI CONSENSUS (aturan, bukan LLM)")
+        f_row(32, "Bull / Netral / Bear", f_p(bull) + " / " + f_p(neut) + " / " + f_p(bear), color.white)
+        f_row(33, "Cakupan data", f_p(cover), color.white)
+        f_row(34, "Konflik", extreme ? "⚠️ SIGNAL CONFLICT (ekstrem)" : conflict ? "⚠️ SIGNAL CONFLICT" : "Tidak signifikan", conflict ? color.orange : color.white)
+        f_head(35, "EDGE SCORE " + str.tostring(edge, "#") + "/100 " + edgeTxt)
+        f_row(36, "Historical edge", edgeProven ? "PROVEN (historis)" : "UNPROVEN / NO PROVEN EDGE", edgeProven ? color.lime : color.orange)
+        f_row(37, "Sample / Rezim", (oN < minOOS ? "⚠️ LOW SAMPLE " : "OK ") + str.tostring(oN) + " OOS / " + (regDep ? "REGIME-DEPENDENT" : "tersebar"), color.white)
+        f_head(38, "FINAL DECISION")
+        f_row(39, "Keputusan", signal == "BUY" ? "🟢 BUY" : signal == "SELL" ? "🔴 SELL" : signal == "WAIT" ? "🟡 WAIT" : signal, sigC)
+        f_row(40, "Validation", str.tostring(valid, "#") + "/100", color.white)
+        string why = ""
+        if fails.size() > 0
+            for i = 0 to math.min(fails.size(), 5) - 1
+                why += str.tostring(i + 1) + ". " + fails.get(i) + "\n"
+        else
+            why := "1. Semua gate lolos\n2. Edge OOS positif\n3. Robustness " + str.tostring(robust, "#") + "\n4. Overfitting " + ofRisk + "\n5. Konsensus searah"
+        f_row(41, "Alasan", why, color.white)
+        string inval = setup == 1 ? "Close < " + str.tostring(close - atr * atrMult, format.mintick) + " (stop)" : setup == -1 ? "Close > " + str.tostring(close + atr * atrMult, format.mintick) + " (stop)" : "Tunggu setup baru"
+        f_row(42, "INVALIDATION", inval, color.white)
+        f_row(43, "Target (" + f_n(rr) + "R)", setup == 0 ? "-" : str.tostring(close + setup * atr * atrMult * rr, format.mintick), color.white)
+        f_row(44, "Ukuran posisi", setup == 0 ? "-" : f_p(math.min(1.0, riskPct / (atr * atrMult / close))) + " modal", color.white)
+        f_row(45, "KUALITAS DATA", quality, color.white)
+        f_row(46, "Konfirmasi diperlukan", conflict ? "Technical/Cycle searah dengan Macro/On-chain" : "-", color.white)
+        f_row(47, "Catatan", "Tidak ada jaminan profit", color.gray)
+
+    if showAg
+        array<string> h = array.from("AGEN", "ARAH", "YAKIN", "BUKTI", "PEMBATALAN", "KUALITAS")
+        for c = 0 to 5
+            table.cell(tA, c, 0, h.get(c), text_color=color.yellow, text_size=size.tiny)
+        for i = 0 to 16
+            bool ok = aOk.get(i)
+            float sc = aS.get(i)
+            string na_ = i == 12 ? "TERBATAS / TIDAK BERLAKU" : "N/A"
+            // Agen 13 memakai label fundamental
+            string d = not ok ? na_ : i == 12 ? (sc > 0.2 ? "MENGUNTUNGKAN" : sc < -0.2 ? "TIDAK MENGUNTUNGKAN" : "NETRAL") : f_dirTxt(sc)
+            string cf = ok ? f_p(math.abs(sc) > 0.2 ? math.abs(sc) * 0.8 : 0.5) : "0%"
+            array<string> v = array.from(aName.get(i), d, cf, aEv.get(i), aInv.get(i), ok ? (i == 3 or i == 12 ? "RENDAH" : "SEDANG") : "-")
+            color c0 = not ok ? color.gray : sc > 0.2 ? color.lime : sc < -0.2 ? color.red : color.white
+            for c = 0 to 5
+                table.cell(tA, c, i + 1, v.get(c), text_color=c == 1 ? c0 : color.white, text_size=size.tiny, text_halign=text.align_left)
+
+    if barstate.isrealtime and signal != lastSignal
+        alert('{"symbol":"' + syminfo.tickerid + '","signal":"' + signal + '","validation":' + str.tostring(valid, "#") + ',"confidence":' + str.tostring(conf * 100, "#") + ',"price":' + str.tostring(close, format.mintick) + ',"time":"' + stamp + '"}', alert.freq_once_per_bar_close)
+    lastSignal := signal
+
+plot(ta.ema(close, fastLen), "EMA cepat", color=color.aqua)
+plot(ta.ema(close, slowLen), "EMA lambat", color=color.orange)

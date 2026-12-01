@@ -1,0 +1,51 @@
+//@version=6
+indicator("⚡ VCE Screener (pra-saring)", "VCE-SCR", overlay=true)
+
+tf   = input.timeframe("240", "Timeframe")
+page = input.string("SEMUA", "Tampilkan", options=["SEMUA", "1-16", "17-32"])
+
+var array<string> syms = array.from("CRYPTOCAP:TOTAL", "BINANCE:TRXUSDT", "BINANCE:SUIUSDT", "BINANCE:GRAMUSDT", "BINANCE:SHIBUSDT", "BINANCE:PEPEUSDT", "BINANCE:NEARUSDT", "BINANCE:APTUSDT", "BINANCE:ARBUSDT", "BINANCE:OPUSDT", "BINANCE:UNIUSDT", "BINANCE:FILUSDT", "BINANCE:XLMUSDT", "BINANCE:ICPUSDT", "BINANCE:DASHUSDT", "BINANCE:XMRUSDT.P", "BINANCE:VETUSDT", "BINANCE:IOSTUSDT", "BINANCE:WLDUSDT", "BINANCE:XAUUSDT.P", "BINANCE:XAGUSDT.P", "BINANCE:XPDUSDT.P", "BINANCE:INTCUSDT.P", "BINANCE:NVDAUSDT.P", "BINANCE:QQQUSDT.P", "BINANCE:ORDIUSDT", "BINANCE:ZECUSDT", "BINANCE:XTZUSDT", "BINANCE:ZENUSDT", "BINANCE:RVNUSDT", "BINANCE:DOTUSDT", "BINANCE:TRUMPUSDT")
+
+f_data() =>
+    float ef = ta.ema(close, 20)
+    float es = ta.ema(close, 50)
+    float el = ta.ema(close, 200)
+    float rsi = ta.rsi(close, 14)
+    float vm = ta.sma(volume, 20)
+    float vr = vm > 0 ? volume / vm : na
+    float ap = ta.atr(14) / close * 100
+    int reg = close > el ? 1 : -1
+    int trend = close > ef and ef > es ? 1 : close < ef and ef < es ? -1 : 0
+    // [1] + lookahead_on = hanya bar yang sudah tutup (tanpa repaint)
+    [close[1], ta.roc(close, 20)[1], rsi[1], vr[1], ap[1], reg[1], trend[1], time_close[1]]
+
+var table t = table.new(position.top_right, 8, 34, bgcolor=color.new(#0b1020, 5), border_width=1, border_color=color.new(color.gray, 80))
+
+f_cell(int c, int r, string v, color col) =>
+    table.cell(t, c, r, v, text_color=col, text_size=size.tiny)
+
+if barstate.isfirst
+    array<string> h = array.from("SIMBOL", "HARGA", "MOM20", "RSI", "VOL x", "ATR%", "SETUP", "TUTUP (WIB)")
+    for c = 0 to 7
+        f_cell(c, 0, h.get(c), color.yellow)
+
+for i = 0 to syms.size() - 1
+    string sym = syms.get(i)
+    [px, mom, rsi, vr, ap, reg, trend, tc] = request.security(sym, tf, f_data(), lookahead=barmerge.lookahead_on, ignore_invalid_symbol=true, calc_bars_count=600)
+    bool show = page == "SEMUA" or (page == "1-16" and i < 16) or (page == "17-32" and i >= 16)
+    if barstate.islast and show
+        int r = (page == "17-32" ? i - 16 : i) + 1
+        string name = str.substring(sym, str.pos(sym, ":") + 1)
+        f_cell(0, r, name, color.white)
+        if na(px)
+            f_cell(1, r, "DATA UNAVAILABLE", color.gray)
+        else
+            bool l = trend == 1 and reg == 1 and rsi > 50 and rsi < 72 and vr >= 1
+            bool s = trend == -1 and reg == -1 and rsi < 50 and rsi > 28 and vr >= 1
+            f_cell(1, r, str.tostring(px, px < 0.001 ? "#.##########" : px < 1 ? "#.#####" : "#.##"), color.white)
+            f_cell(2, r, str.tostring(mom, "#.##") + "%", mom > 0 ? color.lime : color.red)
+            f_cell(3, r, str.tostring(rsi, "#"), color.white)
+            f_cell(4, r, str.tostring(vr, "#.##"), color.white)
+            f_cell(5, r, str.tostring(ap, "#.##"), color.white)
+            f_cell(6, r, l ? "CEK LONG" : s ? "CEK SHORT" : "WAIT", l ? color.lime : s ? color.red : color.yellow)
+            f_cell(7, r, str.format_time(tc, "MM-dd HH:mm", "Asia/Jakarta"), color.gray)
